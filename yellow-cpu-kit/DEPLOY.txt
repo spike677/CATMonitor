@@ -1,0 +1,262 @@
+黄区最终服务器：CATMonitor HPL/HPCG 部署与启动方法（优先控制OOM风险）
+2026-11-30
+
+一、直接交给黄区 Codex 的任务
+
+请在最终测试服务器执行，而不是此前的下载存储服务器。
+检查下载文件、架构、CPU/NUMA/可用内存、Docker父cgroup限制和其他任务。
+使用本包plan_cpu_stress.py只生成保守参数；核对后配置容器硬限制，部署Web并预检。
+服务器空闲时，依次完成小规模功能验收、全核短测、HPL单次计算、HPCG一小时测试。
+每项完成并明确通过后才启动下一项；失败立即收证，不循环重跑，不并发HPL和HPCG。
+发现其他人的任务占用时，不停止他人任务；只取消我们自己的作业，等待空闲后新建Job。
+不改风扇、不上线故障/离线核、不增加额外95°C停止策略。不删除原有日志和容器。
+记录每个Job的冻结参数、峰值内存和数值校验结果；不能把“已启动”报告为“测试通过”。
+如果下载的只有源码，先在允许构建的机器构建配套镜像；离线缺依赖时报告缺项，不混搭旧镜像。
+
+二、为什么先算内存
+
+MemTotal不是测试可用内存；请以启动前的MemAvailable、容器及其父cgroup剩余限额共同约束。
+planner读取Linux宿主MemTotal/MemAvailable、online、当前CPU affinity及物理核拓扑，默认每物理核选一个线程。
+它不启动压测、不安装服务、不修改CPU上线状态。请在最终宿主机运行，不在容器或存储机运行。
+Docker daemon若在另一台机器，不得用当前机器数据计算；在daemon实际所在宿主机运行本包。
+脚本不自动发现Docker父cgroup、容器化宿主或NUMA单节点剩余限制，由黄区Codex先核实。
+这些额外限制更小时，用--max-memory-gib进一步降低预算；不能把宿主预算直接用于受限父cgroup。
+不要为通过预检解除原有资源限制。
+
+初始规则（工程规划余量，不是峰值内存保证）：
+  宿主保留 R = max(4GiB, 总内存20%)
+  容器上限 L = min(总内存60%, 当前MemAvailable70%, MemAvailable-R, 人工指定上限)
+  L向下取整到GiB，不足4GiB时停止规划。
+  MPI固定余量 = 每rank128MiB；线程余量 = 每选用物理核8MiB；再留1GiB。
+  MPI rank较多且内存小时，改用较少ranks、多线程，使进程固定余量不超过L的约15%。
+  HPL：10*N² + 上述余量 <= 0.65*L；NB=256；P×Q=ranks。
+  HPCG：1536*ranks*nx*ny*nz + 上述余量 <= 0.60*L；初始采用立方网格、边长为8的倍数。
+  ranks×threads=选用物理核数。内存上限不是“要全部用满”的目标。
+
+HPCG的1536字节/点是本方案的保守估算，不能当成算法固定值。
+CATMonitor自身HPCG容量预检可能只按512字节/点做下界筛查，预检通过不保证不会OOM。
+mem_limit限制影响范围，不能保证容器自身不OOM；不关闭OOM killer，不靠swap维持压测。
+本方案memswap_limit=mem_limit，表示该容器不额外使用swap；需确认宿主支持并已生效。
+
+三、先检查，再选择镜像来源
+
+在最终Linux宿主机以root/获准sudo执行Bash命令。先准备Docker Engine、Compose v2和Python3。
+
+  uname -m
+  lscpu -e=CPU,ONLINE,SOCKET,CORE,NODE
+  cat /sys/devices/system/cpu/online
+  grep Cpus_allowed_list /proc/self/status
+  free -h
+  df -h
+  uptime
+  ps -eo pid,ppid,user,stat,pcpu,pmem,comm,args --sort=-pcpu | head -25
+  docker version
+  docker compose version
+  docker context show
+  docker info --format '{{.DockerRootDir}} {{.CgroupDriver}} {{.CgroupVersion}}'
+  docker ps -a
+  ss -lntp | grep -E ':(19320|19321|19322|19323|9333)([[:space:]]|$)' || true
+
+有其他作业、同名容器或端口冲突时先处理本项目的部署方案，不能删除/停止他人的服务。
+空闲需结合持续进程观察、CPU和内存，不只看一瞬间load。
+不同NUMA节点容量/剩余量也应核对；不先加严格membind将全部分配锁在单个节点。
+
+由Codex设置实际路径，不要原样使用占位路径：
+  export CM_KIT=/实际路径/黄区部署启动包
+  export CM_INPUT=/实际路径/下载包/inputs
+  export CM_SRC=/实际路径/已解压的CATMonitor源码
+  export CM_ROOT=/opt/catmonitor-yellow-run-20261130
+
+CM_ROOT必须是本次新目录；若已存在先查阅，不能覆盖以前结果。
+源码归档通过tar -xzf CATMonitor-develop.tar.gz -C 新源码目录解压；保留原source-commit.txt。
+
+A. 有control.tar和cpu.tar成品镜像：
+先在镜像附件目录执行sha256sum -c SHA256SUMS，核对配套来源、版本和最终CPU架构，再执行：
+  docker load -i /实际路径/images/control.tar
+  docker load -i /实际路径/images/cpu.tar
+  export CONTROL_IMAGE=catmonitor-generic:transfer
+  export CPU_IMAGE=catmonitor-stress-cpu:transfer
+以上标签只适用于按上一份skopeo说明生成的包，其他包以docker load输出为准。
+核对镜像与源码配套，标签transfer本身不代表develop。旧v0.3.5镜像不冒充最新版。
+
+B. 只有源码/构建输入：
+需要基础镜像、Go模块、APT/APK依赖可获取；完全离线但没有这些依赖时，先取得成品镜像。
+编译会占CPU，且CPU构建有小规模STREAM自检；空闲时或专用构建机执行。
+在源码固定提交已核实的前提下，设CM_SOURCE_SHA为下载记录的完整commit：
+  export CM_SOURCE_SHA=填写下载记录中的完整提交
+  export CM_TAG="yellow-$(uname -m)-${CM_SOURCE_SHA:0:12}"
+  export CONTROL_IMAGE="catmonitor-generic:$CM_TAG"
+  export CPU_IMAGE="catmonitor-stress-cpu:$CM_TAG"
+  cd "$CM_SRC"
+  docker build -f docker/Dockerfile.generic -t "$CONTROL_IMAGE" .
+  bash scripts/stress/build_cpu_runner_image.sh \
+    --image "$CPU_IMAGE" --stream-src "$CM_INPUT/stream.c" \
+    --hpl-src "$CM_INPUT/hpl-2.3.tar.gz" --hpl-dat "$CM_KIT/HPL.dat" \
+    --hpcg-src "$CM_INPUT/hpcg-3.1.tar.gz" --hpcg-dat "$CM_KIT/hpcg.dat" \
+    --build-root "/var/tmp/catmonitor-yellow-build-$CM_TAG" \
+    --stream-array-size 1000000 --stream-ntimes 10 --jobs 2
+
+两条路线最终都必须核对：
+  docker image inspect "$CONTROL_IMAGE" "$CPU_IMAGE" \
+    --format '{{json .RepoTags}} {{.Id}} {{.Os}}/{{.Architecture}}'
+只运行原生架构，aarch64对应arm64，x86_64对应amd64，不用模拟运行作为CPU故障测试。
+
+四、计算参数并生成部署文件
+
+  set -euo pipefail
+  test ! -e "$CM_ROOT"
+  mkdir -p "$CM_ROOT"
+  export CM_PLAN="$CM_ROOT/plan"
+  export CM_GEN="$CM_ROOT/generated"
+  python3 "$CM_KIT/plan_cpu_stress.py" --out "$CM_PLAN"
+  # 如需更小预算，首次执行时改为：--out "$CM_PLAN" --max-memory-gib 16
+  # 如需指定允许核集合，首次执行时增加：--cpu-list 0-47
+  # 不重复写同一plan目录；调整后生成新版本目录并保留旧计划。
+  . "$CM_PLAN/plan.env"
+  cat "$CM_PLAN/plan.json"
+
+  cd "$CM_SRC"
+  bash scripts/stress/generate_stress_deployment.sh \
+    --output-dir "$CM_GEN" --control-image "$CONTROL_IMAGE" --cpu-image "$CPU_IMAGE" \
+    --hpl-processes "$CM_RANKS" --hpl-threads "$CM_THREADS" \
+    --hpl-n "$CM_HPL_N" --hpl-nb "$CM_HPL_NB" --hpl-p "$CM_HPL_P" --hpl-q "$CM_HPL_Q" \
+    --hpcg-processes "$CM_RANKS" --hpcg-threads "$CM_THREADS" \
+    --hpcg-nx "$CM_GRID" --hpcg-ny "$CM_GRID" --hpcg-nz "$CM_GRID" --hpcg-runtime 3600
+
+将新配置设为只测试HPL/HPCG，并将HPCG保护超时从3分钟改成2小时：
+
+  python3 - <<'PY'
+import os, pathlib, re
+p = pathlib.Path(os.environ['CM_GEN']) / 'catmonitor-stress.yaml'
+s = p.read_text()
+s, a = re.subn(r'(?m)^  default_benchmarks:.*$', '  default_benchmarks: [hpl, hpcg]', s)
+s, b = re.subn(r'(?m)^(    stream: \{ enabled: )true', r'\g<1>false', s)
+s, c = re.subn(r'(?m)^(    hpcg:.*timeout: )3m', r'\g<1>2h', s)
+assert (a, b, c) == (1, 1, 1), '上游配置格式变化，请核对后修改，不要跳过'
+p.write_text(s)
+PY
+
+保留完整配置并核对manifest记录；新增limits.yml为最终生效资源覆盖，以compose-resolved.yaml为准。
+本方案不创建压测定时器，CPU待命容器restart=no；系统重启后不得无记录自动重跑测试。
+
+  export CATMONITOR_IMAGE="$CONTROL_IMAGE"
+  export CATMONITOR_STRESS_STATE_DIR="$CM_ROOT/state"
+  mkdir -p "$CATMONITOR_STRESS_STATE_DIR"
+  cmcompose() {
+    docker compose -p catmonitor-yellow \
+      -f "$CM_SRC/docker/docker-compose.yml" \
+      -f "$CM_SRC/docker/docker-compose.stress.yml" \
+      -f "$CM_GEN/docker-compose.stress.generated.yml" \
+      -f "$CM_PLAN/limits.yml" --profile stress-cpu "$@"
+  }
+  cmcompose config > "$CM_ROOT/compose-resolved.yaml"
+  cmcompose up -d
+  cmcompose ps
+  export DAEMON_ID="$(cmcompose ps -q catmonitor)"
+  test -n "$DAEMON_ID"
+  docker inspect catmonitor-stress-cpu \
+    --format 'memory={{.HostConfig.Memory}} memory_swap={{.HostConfig.MemorySwap}} cpuset={{.HostConfig.CpusetCpus}} nano_cpus={{.HostConfig.NanoCpus}} restart={{.HostConfig.RestartPolicy.Name}}'
+
+核对memory与memory_swap均等于CM_MEM_BYTES、cpuset与计划相符。CPU配额应与CM_CORES相符。
+再核对容器父cgroup的有效限额和剩余量；父级比计划紧时先降低计划，不能继续跑。
+Compose限制未生效、内核不支持限额、配置预检失败时停止，不启动负载。
+记录全部环境路径和镜像变量到本次交付记录，新shell先恢复变量和cmcompose函数再用下面命令。
+
+五、预检及小规模功能验收
+
+  docker exec "$DAEMON_ID" catmonitor stress doctor -o table
+  docker exec "$DAEMON_ID" catmonitor stress run --help
+  curl --fail http://127.0.0.1:19322/stress/ -o /dev/null
+  curl --fail http://127.0.0.1:19322/api/stress/config -o "$CM_ROOT/web-config.json"
+
+Web：http://最终服务器管理IP:19322/stress/；若自动回退，按ss和Web日志中的实际端口访问。
+只在可信管理网开放。若没有路由，可以在访问PC建立已有获准的SSH本地转接。
+
+以下命令使用按Job参数能力，必须在run --help中确认存在；旧镜像缺能力时不要删掉参数直接启动默认长测。
+逐条执行Run，记录其Job ID；等该项真正结束并核对通过，再执行下一条，不能整块连续粘贴Run。
+
+先小规模HPL：
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpl \
+    --hpl-n 4096 --hpl-nb 256 --hpl-p 1 --hpl-q 1 \
+    --hpl-mpi-processes 1 --hpl-threads-per-process 1 --timeout 10m -o table
+
+核对status和日志完成后，再小规模HPCG：
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpcg \
+    --hpcg-nx 32 --hpcg-ny 32 --hpcg-nz 32 \
+    --hpcg-mpi-processes 1 --hpcg-threads-per-process 1 \
+    --hpcg-runtime-seconds 60 --timeout 10m -o table
+
+查看某个作业（将JOB_ID替换为实际ID）：
+  docker exec "$DAEMON_ID" catmonitor stress status --job JOB_ID -o json
+  docker stats --no-stream catmonitor-stress-cpu
+
+六、全核试跑，再开始正式压力
+
+继续前再次检查其他任务、MemAvailable及内存限额。预算因业务变化而不足时等待，不杀他人任务。
+HPL短测：ranks/threads/P/Q继承保守计划，只将N减半（NB对齐）；内存约为原矩阵的1/4。
+  export CM_TRIAL_N=$(( CM_HPL_N / 2 / 256 * 256 ))
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpl \
+    --hpl-n "$CM_TRIAL_N" --hpl-nb 256 --hpl-p "$CM_HPL_P" --hpl-q "$CM_HPL_Q" \
+    --hpl-mpi-processes "$CM_RANKS" --hpl-threads-per-process "$CM_THREADS" --timeout 2h -o table
+
+等其明确通过，再以正式网格、全核配置进行120秒HPCG容量试跑：
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpcg \
+    --hpcg-nx "$CM_GRID" --hpcg-ny "$CM_GRID" --hpcg-nz "$CM_GRID" \
+    --hpcg-mpi-processes "$CM_RANKS" --hpcg-threads-per-process "$CM_THREADS" \
+    --hpcg-runtime-seconds 120 --timeout 30m -o table
+
+目标秒数不含全部初始化/校验开销；上述试跑不是一小时验收。
+观察完整过程的内存峰值，不能只看结束时docker stats。HPCG初始化阶段就可能占用大量内存。
+有cgroup v2时可通过容器PID的/proc/PID/cgroup解析实际宿主cgroup路径，记录memory.current、memory.peak、memory.events。
+cgroup v1读取memory.usage_in_bytes、memory.max_usage_in_bytes、memory.failcnt及对应OOM信息。
+记录运行前后计数差值；不要清零/删除已有证据。docker stats统计口径可能扣除cache，不能替代全部cgroup信息。
+OOMKilled=false不能排除仅有容器内某个MPI子进程被OOM杀死。
+
+内存处理规则：
+- 峰值应优先保持在容器上限75%以内；超过时先降低规模，不继续放大。
+- 若运行中cgroup用量超过上限85%，或宿主MemAvailable低于max(4GiB,MemTotal15%)，取消自己的Job并收证。
+- 不关闭OOM killer、不删除他人数据、不清cache伪造可用量，不将SIGKILL/137直接归因SDC。
+- HPCG减每边8个点可显著降内存；HPL减N 10%，矩阵内存约减19%。参数必须重新写回正式配置/本次Job。
+- 同时核对实际MPI进程和OpenMP线程的CPU覆盖；CPU利用率高不等于每个目标物理核都已覆盖。
+
+全核试跑通过且峰值合适后，启动正式HPL（继承已生成的保守默认值）：
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpl --timeout 2h -o table
+
+HPL结束且残差检查明确通过，再启动正式HPCG：
+  docker exec "$DAEMON_ID" catmonitor stress run --bench hpcg --timeout 2h -o table
+
+正式HPCG默认目标3600秒；HPL按单次矩阵求解完成，不是固定计时程序。
+HPL若不足一小时，先记录真实耗时，不为了凑时长突破内存预算。可在同一软硬件和并行配置下按N³关系估算新N，
+但仍必须满足内存限制并实测。内存受限时，一次全核HPL可能无法同时做到一小时且低OOM风险，应如实报告。
+不自动添加外层循环。保护超时终止没有完整校验的作业不计通过。
+
+七、暂停、异常和证据
+
+其他业务进入、内存接近上限或首次发现数值异常时，只取消本部署自己的Job：
+  docker exec "$DAEMON_ID" catmonitor stress cancel --job JOB_ID
+  docker exec "$DAEMON_ID" catmonitor stress status --job JOB_ID -o json
+
+不要使用pkill -f hpcg或killall；其他用户可能也有同名程序。
+HPL、HPCG分开提交并人工/由Codex核对，可以避免前一项失败后继续下一项。
+所拉版本是否支持运行中首错立即停止，需要验证；未验证前由Codex观察日志并取消，不宣称原生已具备。
+
+保存：Job JSON、冻结参数、stdout/stderr、HPL/HPCG原始输出、退出码/信号、内存峰值、OOM计数差值和同期内核日志。
+例如：
+  docker exec "$DAEMON_ID" catmonitor stress status --job JOB_ID -o json > "$CM_ROOT/JOB_ID-status.json"
+  docker inspect catmonitor-stress-cpu > "$CM_ROOT/workload-inspect.json"
+  journalctl -k --since '1 hour ago' > "$CM_ROOT/kernel-last-hour.log"
+
+工作负载证据在catmonitor-stress-cpu挂载的/var/lib/catmonitor/stress下；用docker inspect查看实际卷路径。
+不要把Controller的state目录误认为包含全部MPI原始日志。可用docker cp只复制对应Job目录保留原件。
+明确区分：残差/可复现性FAILED或INVALID、OOM、MPI配置错误、超时、取消和系统硬件异常。
+
+八、交付结论
+
+由黄区Codex填写：节点/架构、CPU集合、NUMA、总/可用内存、父cgroup限制、容器限制、源码commit、镜像ID、
+HPL N/NB/P/Q/ranks/threads、HPCG网格/ranks/threads/时长、Web地址、每个Job ID、峰值内存及最终校验。
+当前包只提供方法和规划器；本地做过规划逻辑检查，不代表已在黄区完成部署或负载验收。
+
+参考：
+https://github.com/Computing-Availability-Tools/CATMonitor/blob/develop/docker/README-generic.md
+https://github.com/Computing-Availability-Tools/CATMonitor/blob/develop/features/stress/STRESS_USER_GUIDE.md
+https://docs.docker.com/engine/containers/resource_constraints/
